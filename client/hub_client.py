@@ -77,6 +77,10 @@ class HubClient:
                         delay = 300
                     else:
                         log.warning("Bot Hub handshake failed: %s", e)
+                except aiohttp.ClientConnectorSSLError as e:
+                    hint = (" (the hub serves plain HTTP here: use ws:// instead of wss://)"
+                            if 'WRONG_VERSION_NUMBER' in str(e) else "")
+                    log.warning("Bot Hub TLS handshake failed%s: %s", hint, e)
                 except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
                     log.warning("Bot Hub unreachable (%s): %s", type(e).__name__, e)
                 except Exception:
