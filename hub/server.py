@@ -9,6 +9,7 @@ Bots dial out to the hub, so they can run anywhere (no open ports needed on thei
 See PROTOCOL.md for the message format.
 """
 import asyncio
+import hashlib
 import html
 import json
 import logging
@@ -23,6 +24,7 @@ from hub.auth import COOKIE_NAME, LoginLimiter, Sessions, check_password
 log = logging.getLogger('hub')
 
 STATIC_DIR = Path(__file__).parent / 'static'
+VERSIONED_ASSETS = ('app.js', 'markdown.js', 'style.css')
 MAX_TEXT = 2000
 MAX_COMMANDS = 100
 HELLO_TIMEOUT = 10
@@ -196,12 +198,21 @@ def same_origin(request):
     return urlsplit(origin).netloc.lower() == request.host.lower()
 
 
+def asset_version():
+    """Short hash of the page's scripts and styles, added to their URLs as ?v=... so a deploy
+    never leaves a browser with new HTML and an old cached app.js or style.css."""
+    digest = hashlib.sha256()
+    for name in VERSIONED_ASSETS:
+        digest.update((STATIC_DIR / name).read_bytes())
+    return digest.hexdigest()[:10]
+
+
 def render_login(request, error=''):
     title = html.escape(request.app[SETTINGS].title)
     page = (STATIC_DIR / 'login.html').read_text(encoding='utf-8')
     error_html = f'<p class="login-error" role="alert">{html.escape(error)}</p>' if error else ''
     return web.Response(
-        text=page.replace('{{title}}', title).replace('{{error}}', error_html),
+        text=page.replace('{{title}}', title).replace('{{error}}', error_html).replace('{{v}}', asset_version()),
         content_type='text/html',
         status=200 if not error else 401,
         headers={'Cache-Control': 'no-store'},
@@ -216,7 +227,8 @@ async def index(request):
     if not logged_in(request):
         raise web.HTTPFound('/login')
     page = (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
-    return web.Response(text=page.replace('{{title}}', html.escape(request.app[SETTINGS].title)),
+    page = page.replace('{{title}}', html.escape(request.app[SETTINGS].title)).replace('{{v}}', asset_version())
+    return web.Response(text=page,
                         content_type='text/html', headers={'Cache-Control': 'no-store'})
 
 
