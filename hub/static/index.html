@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{{title}}</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/markdown.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-head">
+        <img src="/static/icon.svg" alt="" width="28" height="28">
+        <span class="hub-title">{{title}}</span>
+      </div>
+      <nav class="bot-list" id="bot-list" aria-label="Bots"></nav>
+      <form method="post" action="/logout" class="sidebar-foot">
+        <span class="conn" id="conn-status">Connecting…</span>
+        <button type="submit" class="link-button">Log out</button>
+      </form>
+    </aside>
+    <div class="scrim" id="scrim"></div>
+
+    <main class="chat">
+      <header class="chat-head">
+        <button class="icon-button menu-button" id="menu-button" aria-label="Show bots">☰</button>
+        <div class="avatar" id="head-avatar"></div>
+        <div class="chat-head-text">
+          <div class="chat-title" id="chat-title">No bot selected</div>
+          <div class="chat-subtitle" id="chat-subtitle"></div>
+        </div>
+        <button class="icon-button" id="commands-button" aria-expanded="false" title="Commands">⌘ Commands</button>
+        <button class="icon-button" id="clear-button" title="Clear this chat">Clear</button>
+      </header>
+
+      <section class="commands-panel" id="commands-panel" hidden></section>
+
+      <section class="messages" id="messages" aria-live="polite">
+        <div class="empty" id="empty">
+          <p>Pick a bot on the left, then type a command.</p>
+        </div>
+      </section>
+
+      <form class="composer" id="composer" autocomplete="off">
+        <ul class="suggestions" id="suggestions" role="listbox" hidden></ul>
+        <input id="input" type="text" maxlength="2000" placeholder="Message" aria-label="Message"
+               aria-autocomplete="list" aria-controls="suggestions" disabled>
+        <button type="submit" id="send" disabled>Send</button>
+      </form>
+    </main>
+  </div>
+</body>
+</html>

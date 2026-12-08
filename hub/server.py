@@ -1,0 +1,434 @@
+"""
+The hub: a web page where you chat with your bots, and a WebSocket endpoint bots connect to.
+
+    browser  --(cookie login)-->  /ws    --\
+                                            hub routes messages by bot id
+    bot      --(Bearer token)-->  /bot   --/
+
+Bots dial out to the hub, so they can run anywhere (no open ports needed on their side).
+See PROTOCOL.md for the message format.
+"""
+import asyncio
+import html
+import json
+import logging
+import secrets
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from aiohttp import WSMsgType, web
+
+from hub.auth import COOKIE_NAME, LoginLimiter, Sessions, check_password
+
+log = logging.getLogger('hub')
+
+STATIC_DIR = Path(__file__).parent / 'static'
+MAX_TEXT = 2000
+MAX_COMMANDS = 100
+HELLO_TIMEOUT = 10
+
+SETTINGS = web.AppKey('settings', object)
+HUB = web.AppKey('hub', object)
+SESSIONS = web.AppKey('sessions', object)
+LIMITER = web.AppKey('limiter', object)
+
+
+# ------------------------------------------------------------
+# Bot info sanitising (bots are trusted-ish, but keep the page safe and tidy)
+# ------------------------------------------------------------
+
+def _str(value, limit):
+    return value[:limit] if isinstance(value, str) else ''
+
+
+def _url(value):
+    value = _str(value, 500)
+    return value if urlsplit(value).scheme in ('http', 'https') else ''
+
+
+def _color(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and 0 <= value <= 0xFFFFFF:
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = int(value.lstrip('#'), 16)
+        except ValueError:
+            return None
+        return parsed if 0 <= parsed <= 0xFFFFFF else None
+    return None
+
+
+def clean_bot_info(bot_id, raw):
+    raw = raw if isinstance(raw, dict) else {}
+    commands = []
+    for item in (raw.get('commands') or [])[:MAX_COMMANDS]:
+        if isinstance(item, dict) and _str(item.get('name'), 64):
+            commands.append({
+                'name': _str(item.get('name'), 64),
+                'usage': _str(item.get('usage'), 200),
+                'description': _str(item.get('description'), 300),
+                'group': _str(item.get('group'), 64),
+            })
+    return {
+        'id': bot_id,
+        'name': _str(raw.get('name'), 64) or bot_id,
+        'description': _str(raw.get('description'), 300),
+        'avatar': _url(raw.get('avatar')),
+        'color': _color(raw.get('color')),
+        'prefix': _str(raw.get('prefix'), 5),
+        'placeholder': _str(raw.get('placeholder'), 100),
+        'commands': commands,
+    }
+
+
+# ------------------------------------------------------------
+# Connection registry
+# ------------------------------------------------------------
+
+class BotOffline(Exception):
+    pass
+
+
+class BotConnection:
+    def __init__(self, bot_id, ws, info):
+        self.id = bot_id
+        self.ws = ws
+        self.info = info
+        self.pending = {}   # request id -> Future
+
+    async def request(self, payload, timeout):
+        request_id = secrets.token_hex(8)
+        future = asyncio.get_running_loop().create_future()
+        self.pending[request_id] = future
+        try:
+            await self.ws.send_json({**payload, 'id': request_id})
+            return await asyncio.wait_for(future, timeout)
+        except (ConnectionResetError, RuntimeError) as e:
+            raise BotOffline(str(e)) from e
+        finally:
+            self.pending.pop(request_id, None)
+
+    def resolve(self, message):
+        future = self.pending.get(message.get('id'))
+        if future and not future.done():
+            future.set_result(message)
+
+    def fail_all(self):
+        for future in self.pending.values():
+            if not future.done():
+                future.set_exception(BotOffline('The bot went offline'))
+
+
+class Hub:
+    def __init__(self, bot_ids=()):
+        self.bots = {}                       # id -> BotConnection (online)
+        # Configured bots are listed even before they ever connect.
+        self.known = {bot_id: clean_bot_info(bot_id, {}) for bot_id in bot_ids}
+        self.browsers = set()
+
+    def bot_list(self):
+        listed = []
+        for bot_id in sorted(self.known, key=lambda b: (b not in self.bots, self.known[b]['name'].lower())):
+            listed.append({**self.known[bot_id], 'online': bot_id in self.bots})
+        return listed
+
+    async def broadcast_bots(self):
+        message = {'type': 'bots', 'bots': self.bot_list()}
+        for ws in list(self.browsers):
+            try:
+                await ws.send_json(message)
+            except (ConnectionResetError, RuntimeError):
+                self.browsers.discard(ws)
+
+    async def add_bot(self, connection):
+        old = self.bots.get(connection.id)
+        self.bots[connection.id] = connection
+        self.known[connection.id] = connection.info
+        if old is not None:
+            log.info("Bot %s reconnected; closing its previous connection", connection.id)
+            old.fail_all()
+            await old.ws.close(code=4000, message=b'replaced by a new connection')
+        await self.broadcast_bots()
+
+    async def remove_bot(self, connection):
+        connection.fail_all()
+        if self.bots.get(connection.id) is connection:
+            del self.bots[connection.id]
+            await self.broadcast_bots()
+
+    async def ask(self, bot_id, payload, timeout):
+        connection = self.bots.get(bot_id)
+        if connection is None:
+            raise BotOffline(f'{self.known.get(bot_id, {}).get("name", bot_id)} is offline')
+        return await connection.request(payload, timeout)
+
+
+# ------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------
+
+def client_address(request):
+    """The visitor's address. Behind Nginx this comes from the proxy headers."""
+    real_ip = request.headers.get('X-Real-IP')
+    if real_ip:
+        return real_ip.strip()
+    forwarded = request.headers.get('X-Forwarded-For')
+    if forwarded:
+        return forwarded.split(',')[0].strip()
+    return request.remote or 'unknown'
+
+
+def is_https(request):
+    return request.secure or request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
+
+
+def logged_in(request):
+    return request.app[SESSIONS].valid(request.cookies.get(COOKIE_NAME))
+
+
+def same_origin(request):
+    """Block other websites from opening a WebSocket with the visitor's cookie."""
+    origin = request.headers.get('Origin')
+    if not origin:
+        return True   # not a browser
+    return urlsplit(origin).netloc.lower() == request.host.lower()
+
+
+def render_login(request, error=''):
+    title = html.escape(request.app[SETTINGS].title)
+    page = (STATIC_DIR / 'login.html').read_text(encoding='utf-8')
+    error_html = f'<p class="login-error" role="alert">{html.escape(error)}</p>' if error else ''
+    return web.Response(
+        text=page.replace('{{title}}', title).replace('{{error}}', error_html),
+        content_type='text/html',
+        status=200 if not error else 401,
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
+# ------------------------------------------------------------
+# HTTP routes
+# ------------------------------------------------------------
+
+async def index(request):
+    if not logged_in(request):
+        raise web.HTTPFound('/login')
+    page = (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
+    return web.Response(text=page.replace('{{title}}', html.escape(request.app[SETTINGS].title)),
+                        content_type='text/html', headers={'Cache-Control': 'no-store'})
+
+
+async def login_page(request):
+    if logged_in(request):
+        raise web.HTTPFound('/')
+    return render_login(request)
+
+
+async def login_submit(request):
+    address = client_address(request)
+    limiter = request.app[LIMITER]
+    wait = limiter.locked_for(address)
+    if wait:
+        return render_login(request, f'Too many attempts. Try again in {wait // 60 + 1} minutes.')
+
+    form = await request.post()
+    password = str(form.get('password', ''))
+    if not check_password(password, request.app[SETTINGS].password):
+        limiter.failure(address)
+        log.warning("Failed login from %s", address)
+        return render_login(request, 'Wrong password.')
+
+    limiter.success(address)
+    response = web.HTTPFound('/')
+    response.set_cookie(COOKIE_NAME, request.app[SESSIONS].issue(),
+                        max_age=request.app[SESSIONS].max_age, httponly=True,
+                        samesite='Lax', secure=is_https(request), path='/')
+    raise response
+
+
+async def logout(request):
+    response = web.HTTPFound('/login')
+    response.del_cookie(COOKIE_NAME, path='/')
+    raise response
+
+
+async def healthz(request):
+    return web.json_response({'ok': True, 'bots_online': len(request.app[HUB].bots)})
+
+
+# ------------------------------------------------------------
+# Browser WebSocket
+# ------------------------------------------------------------
+
+async def _handle_browser_message(hub, settings, ws, message):
+    kind = message.get('type')
+    bot_id = message.get('bot')
+    client_id = message.get('id')
+    text = message.get('text')
+    if kind not in ('message', 'suggest') or not isinstance(bot_id, str) or not isinstance(text, str):
+        return
+    text = text[:MAX_TEXT]
+
+    if kind == 'message':
+        try:
+            answer = await hub.ask(bot_id, {'type': 'message', 'text': text, 'user': {'name': 'web'}},
+                                   settings.reply_timeout)
+            if answer.get('type') == 'error':
+                reply = {'type': 'error', 'error': _str(answer.get('error'), 500) or 'The bot reported an error'}
+            else:
+                replies = answer.get('replies')
+                reply = {'type': 'reply', 'replies': replies if isinstance(replies, list) else []}
+        except BotOffline as e:
+            reply = {'type': 'error', 'error': str(e)}
+        except asyncio.TimeoutError:
+            reply = {'type': 'error', 'error': 'The bot did not answer in time'}
+    else:
+        try:
+            answer = await hub.ask(bot_id, {'type': 'suggest', 'text': text}, 5)
+            items = [i[:200] for i in answer.get('items') or [] if isinstance(i, str)][:25]
+        except (BotOffline, asyncio.TimeoutError):
+            items = []
+        reply = {'type': 'suggestions', 'items': items}
+
+    try:
+        await ws.send_json({**reply, 'id': client_id, 'bot': bot_id})
+    except (ConnectionResetError, RuntimeError):
+        pass
+
+
+async def browser_ws(request):
+    if not logged_in(request):
+        raise web.HTTPUnauthorized(text='Log in first')
+    if not same_origin(request):
+        raise web.HTTPForbidden(text='Cross-origin WebSocket refused')
+
+    hub, settings = request.app[HUB], request.app[SETTINGS]
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 1024)
+    await ws.prepare(request)
+    hub.browsers.add(ws)
+    tasks = set()
+    try:
+        await ws.send_json({'type': 'bots', 'bots': hub.bot_list()})
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            try:
+                message = json.loads(msg.data)
+            except ValueError:
+                continue
+            if not isinstance(message, dict):
+                continue
+            if len(tasks) >= 20:   # a runaway tab; don't queue unlimited work
+                await ws.send_json({'type': 'error', 'id': message.get('id'), 'bot': message.get('bot'),
+                                    'error': 'Too many requests at once; wait for the bot to answer'})
+                continue
+            task = asyncio.create_task(_handle_browser_message(hub, settings, ws, message))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+    finally:
+        hub.browsers.discard(ws)
+        for task in tasks:
+            task.cancel()
+    return ws
+
+
+# ------------------------------------------------------------
+# Bot WebSocket
+# ------------------------------------------------------------
+
+def _bot_for_token(settings, header):
+    scheme, _, token = (header or '').partition(' ')
+    if scheme.lower() != 'bearer' or not token:
+        return None
+    for bot_id, expected in settings.bot_tokens.items():
+        if secrets.compare_digest(token.strip().encode(), expected.encode()):
+            return bot_id
+    return None
+
+
+async def bot_ws(request):
+    settings, hub = request.app[SETTINGS], request.app[HUB]
+    bot_id = _bot_for_token(settings, request.headers.get('Authorization'))
+    if bot_id is None:
+        log.warning("Rejected bot connection from %s (bad or missing token)", client_address(request))
+        raise web.HTTPUnauthorized(text='Unknown bot token')
+
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=4 * 1024 * 1024)
+    await ws.prepare(request)
+
+    try:
+        first = await ws.receive(timeout=HELLO_TIMEOUT)
+        hello = json.loads(first.data) if first.type == WSMsgType.TEXT else {}
+    except (asyncio.TimeoutError, ValueError):
+        hello = {}
+    if not isinstance(hello, dict) or hello.get('type') != 'hello':
+        await ws.close(code=4001, message=b'expected a hello message first')
+        return ws
+
+    connection = BotConnection(bot_id, ws, clean_bot_info(bot_id, hello.get('bot')))
+    await ws.send_json({'type': 'welcome', 'bot_id': bot_id})
+    await hub.add_bot(connection)
+    log.info("Bot %s (%s) connected from %s", bot_id, connection.info['name'], client_address(request))
+    try:
+        async for msg in ws:
+            if msg.type != WSMsgType.TEXT:
+                continue
+            try:
+                message = json.loads(msg.data)
+            except ValueError:
+                continue
+            if isinstance(message, dict) and message.get('type') in ('reply', 'suggestions', 'error'):
+                connection.resolve(message)
+            elif isinstance(message, dict) and message.get('type') == 'hello':
+                connection.info = clean_bot_info(bot_id, message.get('bot'))
+                hub.known[bot_id] = connection.info
+                await hub.broadcast_bots()
+    finally:
+        await hub.remove_bot(connection)
+        log.info("Bot %s disconnected", bot_id)
+    return ws
+
+
+# ------------------------------------------------------------
+# App
+# ------------------------------------------------------------
+
+@web.middleware
+async def security_headers(request, handler):
+    response = await handler(request)
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('Referrer-Policy', 'same-origin')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault(
+        'Content-Security-Policy',
+        "default-src 'self'; img-src 'self' https: data:; style-src 'self'; script-src 'self'; "
+        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    return response
+
+
+async def _close_sockets(app):
+    hub = app[HUB]
+    for ws in [c.ws for c in hub.bots.values()] + list(hub.browsers):
+        await ws.close(code=1001, message=b'hub shutting down')
+
+
+def create_app(settings):
+    app = web.Application(middlewares=[security_headers], client_max_size=64 * 1024)
+    app[SETTINGS] = settings
+    app[HUB] = Hub(settings.bot_tokens)
+    app[SESSIONS] = Sessions(settings.secret, settings.password, settings.session_days * 86400)
+    app[LIMITER] = LoginLimiter()
+    app.on_shutdown.append(_close_sockets)
+    app.add_routes([
+        web.get('/', index),
+        web.get('/login', login_page),
+        web.post('/login', login_submit),
+        web.post('/logout', logout),
+        web.get('/healthz', healthz),
+        web.get('/ws', browser_ws),
+        web.get('/bot', bot_ws),
+        web.static('/static', STATIC_DIR),
+    ])
+    return app

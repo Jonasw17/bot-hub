@@ -1,0 +1,19 @@
+services:
+  bot-hub:
+    build: .
+    container_name: bot-hub
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HUB_HOST: 0.0.0.0
+      HUB_PORT: "8080"
+    # Host port for Nginx Proxy Manager to forward to (http://<server-ip>:8095).
+    # Change HUB_HOST_PORT in .env if 8095 is taken.
+    ports:
+      - "${HUB_HOST_PORT:-8095}:8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
