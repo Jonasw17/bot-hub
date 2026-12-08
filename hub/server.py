@@ -13,6 +13,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 import secrets
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -28,6 +29,7 @@ VERSIONED_ASSETS = ('app.js', 'markdown.js', 'style.css')
 MAX_TEXT = 2000
 MAX_COMMANDS = 100
 HELLO_TIMEOUT = 10
+VISITOR_RE = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 
 SETTINGS = web.AppKey('settings', object)
 HUB = web.AppKey('hub', object)
@@ -284,8 +286,14 @@ async def _handle_browser_message(hub, settings, ws, message):
     text = text[:MAX_TEXT]
 
     if kind == 'message':
+        # A random id the page keeps per browser, so bots can remember per-visitor state
+        # (quiz progress). It identifies a browser, not a person; everyone shares the login.
+        visitor = message.get('visitor')
+        user = {'name': 'web'}
+        if isinstance(visitor, str) and VISITOR_RE.match(visitor):
+            user['id'] = visitor
         try:
-            answer = await hub.ask(bot_id, {'type': 'message', 'text': text, 'user': {'name': 'web'}},
+            answer = await hub.ask(bot_id, {'type': 'message', 'text': text, 'user': user},
                                    settings.reply_timeout)
             if answer.get('type') == 'error':
                 reply = {'type': 'error', 'error': _str(answer.get('error'), 500) or 'The bot reported an error'}

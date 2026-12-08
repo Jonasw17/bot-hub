@@ -15,6 +15,7 @@ on_message(text, user) returns a list of replies:
     text("**markdown**")                      plain message (Discord markdown)
     embed(discord_embed.to_dict())            a card; any Discord embed dict works
     image("https://...")                      an image
+    buttons([("Next", "!next")])              clickable buttons; a click sends the value as a message
 on_suggest(text) (optional) returns a list of strings for autocomplete.
 
 See PROTOCOL.md in the bot-hub repo for the wire format.
@@ -41,6 +42,11 @@ def embed(data):
 
 def image(url, alt=''):
     return {'type': 'image', 'url': url, 'alt': alt}
+
+
+def buttons(items):
+    """items: [(label, message to send when clicked), ...]"""
+    return {'type': 'buttons', 'buttons': [{'label': label, 'value': value} for label, value in items]}
 
 
 class HubClient:

@@ -45,8 +45,12 @@ The hub answers `{"type": "welcome", "bot_id": "aoe2"}`.
 ## 2. Hub → bot: `message`
 
 ```json
-{"type": "message", "id": "a1b2c3", "text": "?unit knight", "user": {"name": "web"}}
+{"type": "message", "id": "a1b2c3", "text": "?unit knight", "user": {"name": "web", "id": "9f2c41d0a7b3e6c8"}}
 ```
+
+`user.id` is a random id the page stores per browser (missing for old pages). Everyone shares
+the hub login, so it identifies a browser, not a person; use it for per-visitor state such as
+quiz progress.
 
 Answer with the same `id`, within 30 seconds:
 
@@ -56,9 +60,12 @@ Answer with the same `id`, within 30 seconds:
   {"type": "embed", "embed": {"title": "Knight", "color": 16711680, "description": "...",
                               "fields": [{"name": "HP", "value": "100", "inline": true}],
                               "footer": {"text": "..."}, "thumbnail": {"url": "https://..."}}},
-  {"type": "image", "url": "https://...", "alt": "..."}
+  {"type": "image", "url": "https://...", "alt": "..."},
+  {"type": "buttons", "buttons": [{"label": "A. Britons", "value": "?quiz answer 3f9a B"}]}
 ]}
 ```
+
+A click on a button sends its `value` as a normal `message` (the chat shows the `label`).
 
 `embed` is exactly a Discord embed dict, so discord.py bots can send `embed.to_dict()`.
 Or fail it: `{"type": "error", "id": "a1b2c3", "error": "Something broke"}`.

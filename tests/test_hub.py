@@ -280,3 +280,30 @@ def test_python_client_library():
         finally:
             await client.close()
     run(scenario())
+
+
+def test_visitor_id_is_forwarded_only_when_valid():
+    async def scenario():
+        client = await started()
+        try:
+            await login(client)
+            browser = await client.ws_connect('/ws')
+            bot = await client.ws_connect('/bot', headers={'Authorization': f'Bearer {TOKEN}'})
+            await bot.send_json({'type': 'hello', 'bot': {'name': 'Quiz'}})
+            await bot.receive_json()
+            for visitor, expected in [('9f2c41d0a7b3e6c8', '9f2c41d0a7b3e6c8'), ('bad id!', None), (None, None)]:
+                payload = {'type': 'message', 'id': 'v', 'bot': 'aoe2', 'text': 'x'}
+                if visitor is not None:
+                    payload['visitor'] = visitor
+                await browser.send_json(payload)
+                request = await bot.receive_json()
+                assert request['user'].get('id') == expected
+                await bot.send_json({'type': 'reply', 'id': request['id'],
+                                     'replies': [{'type': 'buttons', 'buttons': [{'label': 'Next', 'value': '?quiz'}]}]})
+                reply = await receive_type(browser, 'reply')
+                assert reply['replies'][0]['type'] == 'buttons'
+            await bot.close()
+            await browser.close()
+        finally:
+            await client.close()
+    run(scenario())
