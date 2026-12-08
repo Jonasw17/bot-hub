@@ -33,17 +33,23 @@
           <div class="chat-title" id="chat-title">No bot selected</div>
           <div class="chat-subtitle" id="chat-subtitle"></div>
         </div>
-        <button class="icon-button" id="commands-button" aria-expanded="false" title="Commands">⌘ Commands</button>
+        <button class="icon-button" id="commands-button" aria-expanded="false" title="Commands (Ctrl+/)">⌘ Commands</button>
         <button class="icon-button" id="clear-button" title="Clear this chat">Clear</button>
       </header>
 
-      <section class="commands-panel" id="commands-panel" hidden></section>
-
-      <section class="messages" id="messages" aria-live="polite">
-        <div class="empty" id="empty">
-          <p>Pick a bot on the left, then type a command.</p>
-        </div>
+      <section class="commands-panel" id="commands-panel" hidden>
+        <input class="command-filter" id="command-filter" type="search" placeholder="Filter commands…" aria-label="Filter commands">
+        <div class="command-groups" id="command-groups"></div>
       </section>
+
+      <div class="messages-wrap">
+        <section class="messages" id="messages" aria-live="polite">
+          <div class="empty" id="empty">
+            <p>Pick a bot on the left, then type a command.</p>
+          </div>
+        </section>
+        <button type="button" class="jump-button" id="jump-button" hidden>New messages ↓</button>
+      </div>
 
       <form class="composer" id="composer" autocomplete="off">
         <ul class="suggestions" id="suggestions" role="listbox" hidden></ul>
@@ -51,6 +57,12 @@
                aria-autocomplete="list" aria-controls="suggestions" disabled>
         <button type="submit" id="send" disabled>Send</button>
       </form>
+      <div class="hints" id="hints">
+        <span><kbd>↑</kbd> last command</span>
+        <span><kbd>Tab</kbd> complete</span>
+        <span><kbd>Alt</kbd>+<kbd>↑↓</kbd> switch bot</span>
+        <span><kbd>Ctrl</kbd>+<kbd>/</kbd> commands</span>
+      </div>
     </main>
   </div>
 </body>

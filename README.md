@@ -5,7 +5,9 @@ One web page to chat with all your bots, the same way you would in Discord.
 - Bots **dial in** to the hub over a WebSocket, so they can run anywhere (server, desktop, Pi) without open ports.
 - The sidebar shows every configured bot with a live online/offline dot.
 - Replies render like Discord: markdown, embeds with colors and fields, images.
-- Clickable command list and autocomplete, when the bot supports them.
+- Clickable command list (with a filter) and autocomplete, when the bot supports them.
+- Unread badges, per-bot command history (↑/↓), drafts kept per bot, copy / send-again on hover,
+  and shortcuts: <kbd>Alt</kbd>+<kbd>↑↓</kbd> switch bot, <kbd>Ctrl</kbd>+<kbd>/</kbd> commands.
 - Password login with signed cookies and a lockout after 5 wrong attempts.
 - Only dependency: `aiohttp`. Chat history stays in your browser.
 
