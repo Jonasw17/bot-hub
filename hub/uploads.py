@@ -43,6 +43,17 @@ class Uploads:
         self.max_bytes = max_bytes
         self.keep_seconds = keep_days * 86400
 
+    def check_writable(self):
+        """None if uploads can be stored, else why not."""
+        probe = self.folder / f'.write-test-{secrets.token_hex(4)}'
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            probe.write_bytes(b'')
+            probe.unlink()
+        except OSError as e:
+            return f'{e.strerror or e} ({self.folder.resolve()})'
+        return None
+
     def _paths(self, file_id):
         return self.folder / f'{file_id}.bin', self.folder / f'{file_id}.json'
 

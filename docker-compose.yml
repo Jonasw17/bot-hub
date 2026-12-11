@@ -12,13 +12,15 @@ services:
     # Change HUB_HOST_PORT in .env if 8095 is taken.
     ports:
       - "${HUB_HOST_PORT:-8095}:8080"
-    # Files people attach in the chat, kept in ./uploads for UPLOAD_KEEP_DAYS (default 3), then deleted.
-    # Runs as the user who deploys (deploy.sh sets HUB_UID/HUB_GID) so that user owns ./uploads.
+    # Files people attach in the chat, kept for UPLOAD_KEEP_DAYS (default 3), then deleted.
+    # A named volume: Docker creates it owned by the container's user, so no host folder permissions.
     volumes:
-      - ./uploads:/app/uploads
-    user: "${HUB_UID:-1000}:${HUB_GID:-1000}"
+      - uploads:/app/uploads
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  uploads:

@@ -13,6 +13,7 @@ import hashlib
 import html
 import json
 import logging
+import os
 import re
 import secrets
 from pathlib import Path
@@ -528,6 +529,10 @@ async def _close_sockets(app):
 
 async def _upload_janitor(app):
     """Delete uploads older than UPLOAD_KEEP_DAYS, at startup and then every hour."""
+    problem = app[UPLOADS].check_writable()
+    if problem:
+        log.error("Attached files can't be stored: %s. The uploads folder must be writable by the "
+                  "hub's user (uid %s).", problem, os.getuid() if hasattr(os, 'getuid') else '?')
     async def sweep():
         while True:
             try:
