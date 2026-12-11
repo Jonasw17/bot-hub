@@ -30,6 +30,7 @@ All messages are JSON text frames.
     "color": 5793266,
     "prefix": "?",
     "placeholder": "e.g. ?unit knight",
+    "attachments": true,
     "commands": [
       {"name": "unit", "usage": "<unit> [civ]", "description": "Unit stats", "group": "Units"}
     ]
@@ -38,7 +39,8 @@ All messages are JSON text frames.
 ```
 
 Every field in `bot` is optional. `color` is a number or `"#5865f2"`. The command list drives the
-clickable command chips on the page. Send `hello` again at any time to update the info.
+clickable command chips on the page. `attachments: true` turns on the page's attach button
+(see below); without it the hub refuses files for this bot. Send `hello` again at any time to update the info.
 
 The hub answers `{"type": "welcome", "bot_id": "aoe2"}`.
 
@@ -51,6 +53,25 @@ The hub answers `{"type": "welcome", "bot_id": "aoe2"}`.
 `user.id` is a random id the page stores per browser (missing for old pages). Everyone shares
 the hub login, so it identifies a browser, not a person; use it for per-visitor state such as
 quiz progress.
+
+When someone attaches files (only to bots that said `"attachments": true`), the message lists
+them. `text` may then be empty:
+
+```json
+{"type": "message", "id": "a1b2c3", "text": "what's in this?", "user": {"name": "web"},
+ "attachments": [{"id": "6P6d1ZzCfFe2-6kMUH5j5Q", "name": "build.png", "type": "image/png", "size": 48213,
+                  "url": "https://bots.example.com/files/6P6d1ZzCfFe2-6kMUH5j5Q"}]}
+```
+
+Download a file with your token: `GET <url>` with `Authorization: Bearer <token>`. A bot can only
+download files that were sent to it. The page uploads files to the hub over HTTP (`POST /upload`),
+so a file never travels inside a WebSocket message.
+
+- At most 10 files per message and `UPLOAD_MAX_MB` (default 25) per file.
+- `name` has no folders in it. `type` is the MIME type the browser reported
+  (`application/octet-stream` if unknown).
+- The hub deletes files after `UPLOAD_KEEP_DAYS` (default 3). Download them when the message arrives,
+  or within those days.
 
 Answer with the same `id`, within 30 seconds:
 

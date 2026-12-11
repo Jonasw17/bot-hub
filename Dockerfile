@@ -7,7 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
-RUN useradd --system --no-create-home hub
+RUN useradd --system --no-create-home hub && mkdir -p /app/uploads && chown hub /app/uploads
 USER hub
 
 EXPOSE 8080

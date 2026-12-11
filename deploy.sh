@@ -27,6 +27,9 @@ fi
 
 echo "$(date -Is) deploying ${remote_rev:0:7}: $(git log -1 --format=%s "$remote_rev")"
 git merge --ff-only --quiet "origin/$BRANCH"
+# The container runs as this user and keeps attached files in ./uploads (deleted after 3 days).
+mkdir -p uploads
+export HUB_UID="$(id -u)" HUB_GID="$(id -g)"
 "${compose[@]}" up -d --build --remove-orphans
 docker image prune -f >/dev/null
 echo "$(date -Is) done"

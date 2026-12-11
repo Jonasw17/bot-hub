@@ -326,6 +326,55 @@ kbd {
 .suggestion { padding: 7px 10px; border-radius: 4px; cursor: pointer; }
 .suggestion:hover, .suggestion.active { background: var(--active); }
 
+/* ---------- attachments ---------- */
+.composer .attach-button {
+  flex: none; width: 42px; padding: 0; border-radius: 8px; background: var(--elev); color: var(--muted);
+  font-size: 24px; font-weight: 400; line-height: 1;
+}
+.composer .attach-button:hover:not(:disabled) { color: var(--text); background: var(--hover); filter: none; }
+.tray { padding: 8px 16px 0; }
+.tray-files { display: flex; flex-wrap: wrap; gap: 8px; }
+.tray-item { position: relative; }
+.tray-item .file-image { max-height: 88px; max-width: 160px; margin: 0; }
+.tray-remove {
+  position: absolute; top: -6px; right: -6px; width: 22px; height: 22px; padding: 0; border: 0;
+  border-radius: 50%; background: var(--bad); color: #fff; font-size: 15px; line-height: 22px; cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+}
+.tray-remove:hover { filter: brightness(1.1); }
+.tray-note { margin: 6px 0 0; font-size: 13px; color: var(--bad); }
+.tray-progress {
+  position: absolute; left: 6px; right: 6px; bottom: 6px; height: 4px; border-radius: 2px;
+  background: rgba(0, 0, 0, 0.35); overflow: hidden;
+}
+.tray-progress i { display: block; height: 100%; width: 0; background: var(--bot); transition: width 0.15s; }
+.tray-item.failed .file-image, .tray-item.failed .file-card { opacity: 0.45; }
+.tray-error {
+  position: absolute; left: 4px; right: 4px; bottom: 4px; padding: 1px 4px; border-radius: 4px;
+  background: var(--bad); color: #fff; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.file-link { display: block; color: inherit; }
+.file-link:hover .file-card { border-color: var(--bot); }
+.file-link:hover .file-image { filter: brightness(1.08); }
+.msg-files { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.file-image { display: block; max-width: min(100%, 240px); max-height: 200px; border-radius: 8px; }
+.file-card {
+  display: flex; align-items: center; gap: 10px; max-width: 280px; padding: 8px 12px 8px 8px;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--embed-bg);
+}
+.file-ext {
+  flex: none; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 6px;
+  background: var(--bot); color: #fff; font-size: 11px; font-weight: 700; letter-spacing: 0.02em;
+}
+.file-text { min-width: 0; }
+.file-name { font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-size { font-size: 12px; color: var(--muted); }
+.drop-target .messages-wrap::after {
+  content: "Drop files to attach"; position: absolute; inset: 8px; display: grid; place-items: center;
+  border: 2px dashed var(--bot); border-radius: 12px; background: var(--panel); opacity: 0.94;
+  font-size: 18px; font-weight: 600; color: var(--text); pointer-events: none; z-index: 6;
+}
+
 .scrim { display: none; }
 
 /* ---------- small screens ---------- */
@@ -343,6 +392,7 @@ kbd {
   .msg { padding: 2px 12px; gap: 10px; }
   .msg-actions { right: 12px; }
   .composer { padding: 10px 12px 12px; }
+  .tray { padding: 8px 12px 0; }
   .hints { display: none; }
   .embed-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

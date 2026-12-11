@@ -53,6 +53,9 @@ class Settings:
     port: int = 8080
     session_days: int = 30
     reply_timeout: float = 30.0
+    upload_dir: str = 'uploads'
+    upload_max_mb: int = 25
+    upload_keep_days: float = 3
 
     @classmethod
     def from_env(cls):
@@ -72,4 +75,7 @@ class Settings:
             port=int(os.getenv('HUB_PORT', '8080')),
             session_days=int(os.getenv('SESSION_DAYS', '30')),
             reply_timeout=float(os.getenv('REPLY_TIMEOUT', '30')),
+            upload_dir=os.getenv('UPLOAD_DIR', 'uploads'),
+            upload_max_mb=int(os.getenv('UPLOAD_MAX_MB', '25')),
+            upload_keep_days=float(os.getenv('UPLOAD_KEEP_DAYS', '3')),
         )

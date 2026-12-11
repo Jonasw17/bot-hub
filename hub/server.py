@@ -16,11 +16,12 @@ import logging
 import re
 import secrets
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from aiohttp import WSMsgType, web
 
 from hub.auth import COOKIE_NAME, LoginLimiter, Sessions, check_password
+from hub.uploads import INLINE_TYPES, UploadTooBig, Uploads
 
 log = logging.getLogger('hub')
 
@@ -30,11 +31,14 @@ MAX_TEXT = 2000
 MAX_COMMANDS = 100
 HELLO_TIMEOUT = 10
 VISITOR_RE = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
+MAX_FILES = 10           # per message
+JANITOR_INTERVAL = 3600  # seconds between sweeps of old uploads
 
 SETTINGS = web.AppKey('settings', object)
 HUB = web.AppKey('hub', object)
 SESSIONS = web.AppKey('sessions', object)
 LIMITER = web.AppKey('limiter', object)
+UPLOADS = web.AppKey('uploads', object)
 
 
 # ------------------------------------------------------------
@@ -83,8 +87,25 @@ def clean_bot_info(bot_id, raw):
         'color': _color(raw.get('color')),
         'prefix': _str(raw.get('prefix'), 5),
         'placeholder': _str(raw.get('placeholder'), 100),
+        'attachments': raw.get('attachments') is True,
         'commands': commands,
     }
+
+
+class BadAttachment(ValueError):
+    pass
+
+
+def attachment_ids(raw):
+    """The page sends the files of a message as [{"id": ...}] (ids from POST /upload)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or len(raw) > MAX_FILES:
+        raise BadAttachment(f'Attach at most {MAX_FILES} files per message')
+    ids = [item.get('id') if isinstance(item, dict) else item for item in raw]
+    if not all(isinstance(i, str) for i in ids):
+        raise BadAttachment('Bad attachment')
+    return ids
 
 
 # ------------------------------------------------------------
@@ -96,10 +117,11 @@ class BotOffline(Exception):
 
 
 class BotConnection:
-    def __init__(self, bot_id, ws, info):
+    def __init__(self, bot_id, ws, info, base_url=''):
         self.id = bot_id
         self.ws = ws
         self.info = info
+        self.base_url = base_url   # how this bot reaches the hub over HTTP, for file downloads
         self.pending = {}   # request id -> Future
 
     async def request(self, payload, timeout):
@@ -188,6 +210,10 @@ def is_https(request):
     return request.secure or request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
 
 
+def base_url(request):
+    return f"{'https' if is_https(request) else 'http'}://{request.host}"
+
+
 def logged_in(request):
     return request.app[SESSIONS].valid(request.cookies.get(COOKIE_NAME))
 
@@ -229,7 +255,11 @@ async def index(request):
     if not logged_in(request):
         raise web.HTTPFound('/login')
     page = (STATIC_DIR / 'index.html').read_text(encoding='utf-8')
-    page = page.replace('{{title}}', html.escape(request.app[SETTINGS].title)).replace('{{v}}', asset_version())
+    page = (page.replace('{{title}}', html.escape(request.app[SETTINGS].title))
+            .replace('{{v}}', asset_version())
+            .replace('{{max_files}}', str(MAX_FILES))
+            .replace('{{max_bytes}}', str(request.app[UPLOADS].max_bytes))
+            .replace('{{keep_days}}', f'{request.app[SETTINGS].upload_keep_days:g}'))
     return web.Response(text=page,
                         content_type='text/html', headers={'Cache-Control': 'no-store'})
 
@@ -268,6 +298,48 @@ async def logout(request):
     raise response
 
 
+async def upload(request):
+    """The page uploads one file per request: the raw bytes, the name in X-File-Name (URL-encoded)."""
+    if not logged_in(request):
+        return web.json_response({'error': 'Log in again'}, status=401)
+    if not same_origin(request):
+        return web.json_response({'error': 'Cross-origin upload refused'}, status=403)
+    uploads = request.app[UPLOADS]
+    too_big = {'error': f'Too big (at most {uploads.max_bytes // (1024 * 1024)} MB per file)'}
+    if request.content_length is not None and request.content_length > uploads.max_bytes:
+        return web.json_response(too_big, status=413)
+    try:
+        meta = await uploads.save(request.content, unquote(request.headers.get('X-File-Name', '')),
+                                  request.headers.get('Content-Type'))
+    except UploadTooBig:
+        return web.json_response(too_big, status=413)
+    except OSError as e:
+        log.error("Could not store an upload: %s", e)
+        return web.json_response({'error': 'The hub could not store the file'}, status=500)
+    log.info("Upload %s: %s (%d bytes)", meta['id'], meta['name'], meta['size'])
+    return web.json_response({k: meta[k] for k in ('id', 'name', 'type', 'size')})
+
+
+async def download(request):
+    """A file someone attached. Bots it was sent to fetch it with their token; the page with its login."""
+    uploads = request.app[UPLOADS]
+    meta = uploads.get(request.match_info['file_id'])
+    bot_id = _bot_for_token(request.app[SETTINGS], request.headers.get('Authorization'))
+    allowed = logged_in(request) or (bot_id is not None and meta is not None and bot_id in meta['bots'])
+    if not allowed:
+        raise web.HTTPNotFound(text='No such file') if bot_id else web.HTTPUnauthorized(text='Log in first')
+    if meta is None:
+        days = f'{request.app[SETTINGS].upload_keep_days:g}'
+        raise web.HTTPNotFound(text=f'This file is gone: files are kept for {days} days.')
+    inline = meta['type'] in INLINE_TYPES
+    disposition = "inline" if inline else "attachment"
+    return web.FileResponse(uploads.data_path(meta['id']), headers={
+        'Content-Type': meta['type'] if inline else 'application/octet-stream',
+        'Content-Disposition': f"{disposition}; filename*=UTF-8''{quote(meta['name'], safe='')}",
+        'Cache-Control': 'private, max-age=86400',
+    })
+
+
 async def healthz(request):
     return web.json_response({'ok': True, 'bots_online': len(request.app[HUB].bots)})
 
@@ -276,7 +348,24 @@ async def healthz(request):
 # Browser WebSocket
 # ------------------------------------------------------------
 
-async def _handle_browser_message(hub, settings, ws, message):
+def _attachments_for_bot(hub, uploads, bot_id, ids):
+    connection = hub.bots.get(bot_id)
+    if connection is None:
+        raise BotOffline(f'{hub.known.get(bot_id, {}).get("name", bot_id)} is offline')
+    if not connection.info.get('attachments'):
+        raise BadAttachment(f'{connection.info["name"]} does not accept files')
+    files = []
+    for file_id in ids:
+        meta = uploads.get(file_id)
+        if meta is None:
+            raise BadAttachment('A file is no longer on the hub; attach it again')
+        uploads.allow_bot(meta, bot_id)
+        files.append({'id': meta['id'], 'name': meta['name'], 'type': meta['type'], 'size': meta['size'],
+                      'url': f"{connection.base_url}/files/{meta['id']}"})
+    return files
+
+
+async def _handle_browser_message(hub, settings, uploads, ws, message):
     kind = message.get('type')
     bot_id = message.get('bot')
     client_id = message.get('id')
@@ -292,15 +381,18 @@ async def _handle_browser_message(hub, settings, ws, message):
         user = {'name': 'web'}
         if isinstance(visitor, str) and VISITOR_RE.match(visitor):
             user['id'] = visitor
+        payload = {'type': 'message', 'text': text, 'user': user}
         try:
-            answer = await hub.ask(bot_id, {'type': 'message', 'text': text, 'user': user},
-                                   settings.reply_timeout)
+            ids = attachment_ids(message.get('attachments'))
+            if ids:
+                payload['attachments'] = _attachments_for_bot(hub, uploads, bot_id, ids)
+            answer = await hub.ask(bot_id, payload, settings.reply_timeout)
             if answer.get('type') == 'error':
                 reply = {'type': 'error', 'error': _str(answer.get('error'), 500) or 'The bot reported an error'}
             else:
                 replies = answer.get('replies')
                 reply = {'type': 'reply', 'replies': replies if isinstance(replies, list) else []}
-        except BotOffline as e:
+        except (BotOffline, BadAttachment) as e:
             reply = {'type': 'error', 'error': str(e)}
         except asyncio.TimeoutError:
             reply = {'type': 'error', 'error': 'The bot did not answer in time'}
@@ -344,7 +436,7 @@ async def browser_ws(request):
                 await ws.send_json({'type': 'error', 'id': message.get('id'), 'bot': message.get('bot'),
                                     'error': 'Too many requests at once; wait for the bot to answer'})
                 continue
-            task = asyncio.create_task(_handle_browser_message(hub, settings, ws, message))
+            task = asyncio.create_task(_handle_browser_message(hub, settings, request.app[UPLOADS], ws, message))
             tasks.add(task)
             task.add_done_callback(tasks.discard)
     finally:
@@ -387,7 +479,7 @@ async def bot_ws(request):
         await ws.close(code=4001, message=b'expected a hello message first')
         return ws
 
-    connection = BotConnection(bot_id, ws, clean_bot_info(bot_id, hello.get('bot')))
+    connection = BotConnection(bot_id, ws, clean_bot_info(bot_id, hello.get('bot')), base_url(request))
     await ws.send_json({'type': 'welcome', 'bot_id': bot_id})
     await hub.add_bot(connection)
     log.info("Bot %s (%s) connected from %s", bot_id, connection.info['name'], client_address(request))
@@ -434,19 +526,39 @@ async def _close_sockets(app):
         await ws.close(code=1001, message=b'hub shutting down')
 
 
+async def _upload_janitor(app):
+    """Delete uploads older than UPLOAD_KEEP_DAYS, at startup and then every hour."""
+    async def sweep():
+        while True:
+            try:
+                removed = app[UPLOADS].cleanup()
+                if removed:
+                    log.info("Deleted %d old upload file(s)", removed)
+            except OSError as e:
+                log.warning("Upload cleanup failed: %s", e)
+            await asyncio.sleep(JANITOR_INTERVAL)
+    task = asyncio.create_task(sweep())
+    yield
+    task.cancel()
+
+
 def create_app(settings):
     app = web.Application(middlewares=[security_headers], client_max_size=64 * 1024)
     app[SETTINGS] = settings
     app[HUB] = Hub(settings.bot_tokens)
     app[SESSIONS] = Sessions(settings.secret, settings.password, settings.session_days * 86400)
     app[LIMITER] = LoginLimiter()
+    app[UPLOADS] = Uploads(settings.upload_dir, settings.upload_max_mb * 1024 * 1024, settings.upload_keep_days)
     app.on_shutdown.append(_close_sockets)
+    app.cleanup_ctx.append(_upload_janitor)
     app.add_routes([
         web.get('/', index),
         web.get('/login', login_page),
         web.post('/login', login_submit),
         web.post('/logout', logout),
         web.get('/healthz', healthz),
+        web.post('/upload', upload),
+        web.get(r'/files/{file_id:[A-Za-z0-9_-]{22}}', download),
         web.get('/ws', browser_ws),
         web.get('/bot', bot_ws),
         web.static('/static', STATIC_DIR),

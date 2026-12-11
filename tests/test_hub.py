@@ -1,6 +1,9 @@
 """End-to-end tests: a real hub server, a browser WebSocket, and bots over WebSockets."""
 import asyncio
+import os
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import aiohttp
@@ -14,7 +17,8 @@ sys.path.insert(0, str(ROOT / 'client'))
 from hub.auth import LoginLimiter, Sessions  # noqa: E402
 from hub.config import Settings, parse_bot_tokens  # noqa: E402
 from hub.server import clean_bot_info, create_app  # noqa: E402
-from hub_client import HubClient, embed, text  # noqa: E402
+from hub.uploads import Uploads, clean_name, clean_type  # noqa: E402
+from hub_client import HubClient, clean_old_files, embed, text  # noqa: E402
 
 TOKEN = 'aoe2-token-0123456789abcdef'
 OTHER = 'other-token-0123456789abcdef'
@@ -22,7 +26,8 @@ OTHER = 'other-token-0123456789abcdef'
 
 def make_settings(**overrides):
     values = dict(password='correct horse', secret='test-secret',
-                  bot_tokens={'aoe2': TOKEN, 'other': OTHER}, title='Test Hub', reply_timeout=2)
+                  bot_tokens={'aoe2': TOKEN, 'other': OTHER}, title='Test Hub', reply_timeout=2,
+                  upload_dir=tempfile.mkdtemp(prefix='hub-uploads-'), upload_max_mb=1)
     values.update(overrides)
     return Settings(**values)
 
@@ -304,6 +309,153 @@ def test_visitor_id_is_forwarded_only_when_valid():
                 assert reply['replies'][0]['type'] == 'buttons'
             await bot.close()
             await browser.close()
+        finally:
+            await client.close()
+    run(scenario())
+
+
+async def upload_file(client, data, name='notes.txt', mime='text/plain'):
+    return await client.post('/upload', data=data,
+                             headers={'X-File-Name': name, 'Content-Type': mime})
+
+
+def test_upload_names_and_types_are_cleaned():
+    assert clean_name(r'C:\Users\me\notes.txt') == 'notes.txt'
+    assert clean_name('../../etc/passwd') == 'passwd'
+    assert clean_name('') == 'file'
+    assert clean_type('image/png') == 'image/png'
+    assert clean_type('text/html; charset=utf-8') == 'text/html'
+    assert clean_type('<script>') == 'application/octet-stream'
+
+
+def test_upload_cleanup_deletes_old_files():
+    folder = Path(tempfile.mkdtemp(prefix='hub-uploads-'))
+    uploads = Uploads(folder, 1024, keep_days=3)
+    old, new = folder / 'old.bin', folder / 'new.bin'
+    old.write_bytes(b'x')
+    new.write_bytes(b'y')
+    four_days_ago = time.time() - 4 * 86400
+    os.utime(old, (four_days_ago, four_days_ago))
+    assert uploads.cleanup() == 1
+    assert not old.exists() and new.exists()
+    # The bot side cleans its download folder the same way
+    os.utime(new, (four_days_ago, four_days_ago))
+    assert clean_old_files(folder, 3) == 1 and not new.exists()
+
+
+def test_uploads_need_login_and_respect_the_size_limit():
+    async def scenario():
+        client = await started()
+        try:
+            assert (await upload_file(client, b'hi')).status == 401
+            await login(client)
+            big = await upload_file(client, b'x' * (1024 * 1024 + 1))
+            assert big.status == 413 and 'Too big' in (await big.json())['error']
+            ok = await upload_file(client, b'x' * (512 * 1024), name='a%20b.txt')   # beyond the 64 KB form limit
+            meta = await ok.json()
+            assert ok.status == 200 and meta['name'] == 'a b.txt' and meta['size'] == 512 * 1024
+            cross = await client.post('/upload', data=b'x', headers={'Origin': 'https://evil.example'})
+            assert cross.status == 403
+        finally:
+            await client.close()
+    run(scenario())
+
+
+def test_attachments_reach_bots_that_accept_them():
+    async def scenario():
+        client = await started()
+        try:
+            received, saved = [], []
+            download_dir = tempfile.mkdtemp(prefix='hub-files-')
+
+            async def on_message(message, user, attachments):
+                received.append(attachments)
+                if attachments:
+                    saved.append(await attachments[0].save())
+                    return [text(f'{message!r}: {await attachments[0].text()}')]
+                return [text('no files')]
+
+            url = str(client.make_url('/bot')).replace('http', 'ws', 1)
+            hub_bot = HubClient(url, TOKEN, {'name': 'Files'}, on_message, download_dir=download_dir)
+            task = asyncio.create_task(hub_bot.run())
+            await asyncio.wait_for(hub_bot.connected.wait(), 3)
+
+            # A bot that never said it takes files
+            plain = await client.ws_connect('/bot', headers={'Authorization': f'Bearer {OTHER}'})
+            await plain.send_json({'type': 'hello', 'bot': {'name': 'Plain'}})
+            await plain.receive_json()
+
+            await login(client)
+            browser = await client.ws_connect('/ws')
+            bots = await receive_type(browser, 'bots')
+            assert {b['id']: b['attachments'] for b in bots['bots']} == {'aoe2': True, 'other': False}
+
+            file_id = (await (await upload_file(client, 'héllo wörld'.encode())).json())['id']
+
+            await browser.send_json({'type': 'message', 'id': 'f1', 'bot': 'aoe2', 'text': '',
+                                     'attachments': [{'id': file_id}]})
+            reply = await receive_type(browser, 'reply')
+            assert reply['replies'][0]['text'] == "'': héllo wörld"
+            file = received[0][0]
+            assert (file.id, file.name, file.type, file.size) == (file_id, 'notes.txt', 'text/plain', 13)
+            assert saved[0].parent == Path(download_dir) and saved[0].read_bytes() == 'héllo wörld'.encode()
+
+            page_copy = await client.get(f'/files/{file_id}')
+            assert page_copy.status == 200 and 'inline' in page_copy.headers['Content-Disposition']
+
+            # Plain text still works, with an empty list
+            await browser.send_json({'type': 'message', 'id': 'f2', 'bot': 'aoe2', 'text': 'hi'})
+            assert (await receive_type(browser, 'reply'))['replies'][0]['text'] == 'no files'
+            assert received[1] == []
+
+            await browser.send_json({'type': 'message', 'id': 'f3', 'bot': 'other', 'text': 'x',
+                                     'attachments': [{'id': file_id}]})
+            error = await receive_type(browser, 'error')
+            assert error['id'] == 'f3' and 'does not accept files' in error['error']
+
+            await browser.send_json({'type': 'message', 'id': 'f4', 'bot': 'aoe2', 'text': 'x',
+                                     'attachments': [{'id': 'A' * 22}]})
+            error = await receive_type(browser, 'error')
+            assert error['id'] == 'f4' and 'attach it again' in error['error']
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await plain.close()
+            await browser.close()
+        finally:
+            await client.close()
+    run(scenario())
+
+
+def test_bots_only_download_files_sent_to_them():
+    async def scenario():
+        settings = make_settings()
+        client = await started(settings)
+        try:
+            await login(client)
+            html_id = (await (await upload_file(client, b'<script>alert(1)</script>', 'x.html', 'text/html')).json())['id']
+            # Risky types always download instead of opening as a page on the hub
+            response = await client.get(f'/files/{html_id}')
+            assert response.headers['Content-Type'] == 'application/octet-stream'
+            assert response.headers['Content-Disposition'].startswith('attachment')
+
+            client.session.cookie_jar.clear()
+            assert (await client.get(f'/files/{html_id}')).status == 401
+            other = await client.get(f'/files/{html_id}', headers={'Authorization': f'Bearer {OTHER}'})
+            assert other.status == 404
+        finally:
+            await client.close()
+    run(scenario())
+
+
+def test_page_gets_upload_limits():
+    async def scenario():
+        client = await started()
+        try:
+            await login(client)
+            body = await (await client.get('/')).text()
+            assert f'data-max-bytes="{1024 * 1024}"' in body and 'data-keep-days="3"' in body and '{{' not in body
         finally:
             await client.close()
     run(scenario())

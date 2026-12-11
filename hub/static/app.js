@@ -10,12 +10,19 @@
     commandsPanel: $('commands-panel'), commandFilter: $('command-filter'), commandGroups: $('command-groups'),
     clear: $('clear-button'), messages: $('messages'), jump: $('jump-button'),
     composer: $('composer'), input: $('input'), send: $('send'), suggestions: $('suggestions'),
+    attach: $('attach-button'), fileInput: $('file-input'), tray: $('tray'), trayFiles: $('tray-files'),
+    trayNote: $('tray-note'), filesHint: $('files-hint'),
     chat: document.querySelector('.chat'),
   };
 
   const HISTORY_LIMIT = 150;
   const INPUT_HISTORY_LIMIT = 50;
   const GROUP_WINDOW_MS = 5 * 60 * 1000;
+  // Upload limits come from the hub (it checks them again).
+  const MAX_FILES = Number(els.composer.dataset.maxFiles) || 10;
+  const MAX_BYTES = Number(els.composer.dataset.maxBytes) || 25 * 1024 * 1024;   // per file
+  const KEEP_DAYS = els.composer.dataset.keepDays || '3';
+  const THUMB_SIZE = 240;   // px; small previews of sent images are kept in the chat history
   const hubTitle = document.querySelector('.hub-title').textContent;
 
   const state = {
@@ -25,6 +32,7 @@
     retry: 0, historyPos: -1, draft: '',
     unread: {},                  // bot id -> count of replies not seen yet
     lastRendered: null,          // last entry shown in the current chat (for grouping)
+    files: {},                   // bot id -> [{file, thumb, id, progress, error, ready}] not sent yet
   };
 
   // ---------------- storage (per-browser convenience only) ----------------
@@ -32,7 +40,9 @@
     get(key, fallback) {
       try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); } catch (e) { return fallback; }
     },
-    set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* private mode */ } },
+    set(key, value) {
+      try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; /* private mode or full */ }
+    },
     remove(key) { try { localStorage.removeItem(key); } catch (e) { /* ignore */ } },
   };
   const historyKey = (botId) => `hub.history.${botId}`;
@@ -72,6 +82,11 @@
   const dayKey = (ms) => new Date(ms).toDateString();
   const initial = (name) => (name || '?').trim().charAt(0).toUpperCase();
   const isMobile = () => window.matchMedia('(max-width: 720px)').matches;
+  function fileSize(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
+    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
 
   function dayLabel(ms) {
     const today = new Date(); today.setHours(0, 0, 0, 0);
@@ -198,6 +213,7 @@
     delete state.unread[botId];
     store.set('hub.current', botId);
     hideSuggestions();
+    setTrayNote('');
     els.input.value = store.get(`hub.draft.${botId}`, '') || '';
     els.commandFilter.value = '';
     renderBotList();
@@ -230,6 +246,9 @@
     els.input.placeholder = bot ? (bot.placeholder || `Message ${bot.name}` + (bot.prefix ? `, e.g. ${bot.prefix}help` : '')) : 'Message';
     els.commandsButton.hidden = !(bot && bot.commands.length);
     els.clear.hidden = !bot;
+    els.attach.hidden = !acceptsFiles(bot);
+    els.filesHint.hidden = !acceptsFiles(bot);
+    renderTray();
   }
 
   function updateTitle() {
@@ -319,9 +338,15 @@
   }
 
   function saveEntry(botId, entry) {
-    const history = store.get(historyKey(botId), []);
+    let history = store.get(historyKey(botId), []);
     history.push(entry);
-    store.set(historyKey(botId), history.slice(-HISTORY_LIMIT));
+    history = history.slice(-HISTORY_LIMIT);
+    if (store.set(historyKey(botId), history)) return;
+    // Storage is full (image previews add up): drop previews from older messages, then old messages.
+    for (const old of history.slice(0, -10)) for (const file of old.files || []) delete file.thumb;
+    while (!store.set(historyKey(botId), history) && history.length > 1) {
+      history = history.slice(Math.ceil(history.length / 2));
+    }
   }
 
   // Adds an entry to the open chat, above any "is thinking" rows, with date dividers and grouping.
@@ -370,7 +395,8 @@
     }
 
     if (fromUser) {
-      body.appendChild(el('div', 'msg-text', entry.text));
+      if (entry.text || !entry.files) body.appendChild(el('div', 'msg-text', entry.text));
+      if (entry.files && entry.files.length) body.appendChild(renderSentFiles(entry.files));
     } else if (entry.error) {
       body.appendChild(el('div', 'msg-text', '⚠ ' + entry.error));
     } else {
@@ -393,9 +419,12 @@
     };
     if (entry.from === 'user') {
       const command = entry.command || entry.text;
-      button('↻', 'Send again', () => sendMessage(command, entry.command ? entry.text : undefined));
-      button('✎', 'Edit in the message box', () => setInput(command));
-      button('⧉', 'Copy', (e) => copyText(command, e.currentTarget));
+      // The files themselves aren't kept, so a message with files can't be sent again as it was.
+      if (!entry.files) button('↻', 'Send again', () => sendMessage(command, entry.command ? entry.text : undefined));
+      if (command) {
+        button('✎', 'Edit in the message box', () => setInput(command));
+        button('⧉', 'Copy', (e) => copyText(command, e.currentTarget));
+      }
     } else {
       button('⧉', 'Copy text', (e) => {
         const parts = [...body.children].filter((n) => !n.classList.contains('msg-meta')).map((n) => n.innerText.trim());
@@ -489,14 +518,22 @@
   }
 
   // display: what to show in the chat instead of the command (button presses)
-  function sendMessage(text, display) {
+  // files: [{id, name, type, size, thumb}] uploaded from the message box
+  function sendMessage(text, display, files) {
     text = text.trim();
     const bot = botById(state.current);
-    if (!text || !bot) return;
+    if ((!text && !(files && files.length)) || !bot) return;
     const id = String(state.nextId++);
     const userEntry = display
       ? { from: 'user', bot: bot.id, text: display, command: text, time: Date.now() }
       : { from: 'user', bot: bot.id, text, time: Date.now() };
+    if (files && files.length) {
+      userEntry.files = files.map((f) => {
+        const meta = { id: f.id, name: f.name, type: f.type, size: f.size };
+        if (f.thumb) meta.thumb = f.thumb;
+        return meta;
+      });
+    }
     saveEntry(bot.id, userEntry);
     appendEntry(userEntry, true);
 
@@ -509,10 +546,12 @@
     state.pending.set(id, { bot: bot.id, el: typing, sent: Date.now() });
     scrollToBottom(true);
 
-    if (!send({ type: 'message', id, bot: bot.id, text, visitor: visitorId })) {
+    const payload = { type: 'message', id, bot: bot.id, text, visitor: visitorId };
+    if (files && files.length) payload.attachments = files.map((f) => ({ id: f.id }));
+    if (!send(payload)) {
       finishPending(id, state.pending.get(id), { type: 'error', error: 'Not connected to the hub yet, try again in a moment' });
     }
-    if (!display) rememberInput(bot.id, text);
+    if (!display && text) rememberInput(bot.id, text);
     store.remove(`hub.draft.${bot.id}`);
     state.historyPos = -1;
   }
@@ -552,6 +591,187 @@
       els.messages.scrollTo({ top: els.messages.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
     });
   }
+
+  // ---------------- attachments ----------------
+  // Each file uploads to the hub as soon as it's added and waits in a tray above the message box.
+  // The message then carries only the file ids. The hub keeps files for a few days (bots download
+  // them from there); the chat history keeps names, sizes and a small preview of images.
+  const acceptsFiles = (bot) => !!(bot && bot.attachments);
+  const fileUrl = (id) => (typeof id === 'string' && /^[A-Za-z0-9_-]{22}$/.test(id) ? `/files/${id}` : null);
+
+  function fileCard(name, size) {
+    const card = el('div', 'file-card');
+    const dot = name.lastIndexOf('.');
+    const ext = dot > 0 && dot < name.length - 1 ? name.slice(dot + 1, dot + 5).toUpperCase() : 'FILE';
+    card.appendChild(el('span', 'file-ext', ext));
+    const text = el('div', 'file-text');
+    text.append(el('div', 'file-name', name), el('div', 'file-size', fileSize(size)));
+    card.appendChild(text);
+    card.title = name;
+    return card;
+  }
+
+  function filePreview(name, size, thumb) {
+    if (typeof thumb !== 'string' || !thumb.startsWith('data:image/')) return fileCard(name, size);
+    const img = el('img', 'file-image');
+    img.src = thumb; img.alt = name; img.title = `${name} · ${fileSize(size)}`;
+    return img;
+  }
+
+  function renderSentFiles(files) {
+    const box = el('div', 'msg-files');
+    for (const f of files) {
+      const preview = filePreview(String(f.name || 'file'), Number(f.size) || 0, f.thumb);
+      const url = fileUrl(f.id);
+      if (!url) { box.appendChild(preview); continue; }
+      const link = el('a', 'file-link');
+      link.href = url; link.target = '_blank'; link.rel = 'noopener';
+      link.title = `Open ${f.name} (kept on the hub for ${KEEP_DAYS} days)`;
+      link.appendChild(preview);
+      box.appendChild(link);
+    }
+    return box;
+  }
+
+  function setTrayNote(text) {
+    els.trayNote.textContent = text;
+    renderTray();
+  }
+
+  function renderTray() {
+    const pending = state.files[state.current] || [];
+    els.trayFiles.replaceChildren();
+    for (const item of pending) {
+      const tile = el('div', 'tray-item' + (item.error ? ' failed' : ''));
+      tile.appendChild(filePreview(item.file.name, item.file.size, item.thumb));
+      if (item.error) {
+        tile.appendChild(el('div', 'tray-error', item.error));
+      } else if (!item.id) {
+        const bar = el('div', 'tray-progress');
+        item.bar = el('i');
+        item.bar.style.width = `${Math.round(item.progress * 100)}%`;
+        bar.appendChild(item.bar);
+        tile.appendChild(bar);
+      }
+      const remove = el('button', 'tray-remove', '×');
+      remove.type = 'button';
+      remove.title = `Remove ${item.file.name}`;
+      remove.setAttribute('aria-label', remove.title);
+      remove.onclick = () => { removeFile(pending, item); setTrayNote(''); els.input.focus(); };
+      tile.appendChild(remove);
+      els.trayFiles.appendChild(tile);
+    }
+    els.trayNote.hidden = !els.trayNote.textContent;
+    els.tray.hidden = !pending.length && !els.trayNote.textContent;
+  }
+
+  function removeFile(pending, item) {
+    const index = pending.indexOf(item);
+    if (index >= 0) pending.splice(index, 1);
+    item.removed = true;
+    if (item.xhr) item.xhr.abort();
+  }
+
+  function addFiles(list) {
+    const bot = botById(state.current);
+    if (!bot || !list || !list.length) return;
+    if (!acceptsFiles(bot)) { setTrayNote(`${bot.name} doesn't accept files.`); return; }
+    const pending = state.files[bot.id] || (state.files[bot.id] = []);
+    const skipped = [];
+    for (const file of list) {
+      if (pending.length >= MAX_FILES) { skipped.push(`at most ${MAX_FILES} files per message`); break; }
+      if (file.size > MAX_BYTES) { skipped.push(`${file.name} (over ${fileSize(MAX_BYTES)})`); continue; }
+      const item = { file, thumb: null, id: null, progress: 0, error: null };
+      const thumb = thumbnail(file).then((t) => { item.thumb = t; renderTray(); });
+      item.ready = Promise.all([thumb, uploadFile(item)]);
+      item.ready.catch(() => {});   // shown on the tile instead
+      pending.push(item);
+    }
+    setTrayNote(skipped.length ? `Not added: ${skipped.join(', ')}` : '');
+    if (!isMobile()) els.input.focus();
+  }
+
+  function uploadFile(item) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      item.xhr = xhr;
+      const fail = (message) => { item.error = message; reject(new Error(message)); };
+      xhr.open('POST', '/upload');
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(item.file.name || 'file'));
+      xhr.setRequestHeader('Content-Type', item.file.type || 'application/octet-stream');
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable) return;
+        item.progress = event.loaded / event.total;
+        if (item.bar) item.bar.style.width = `${Math.round(item.progress * 100)}%`;
+      };
+      xhr.onload = () => {
+        let body = {};
+        try { body = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
+        if (xhr.status === 200 && body.id) { item.id = body.id; resolve(); }
+        else fail(body.error || `Upload failed (${xhr.status})`);
+      };
+      xhr.onerror = () => fail('Upload failed');
+      xhr.onabort = () => fail('Removed');
+      xhr.send(item.file);
+    }).finally(() => { item.xhr = null; if (!item.removed) renderTray(); });
+  }
+
+  // A small preview to keep in the chat history (localStorage is only a few MB).
+  async function thumbnail(file) {
+    if (!/^image\/(png|jpe?g|gif|webp|bmp|avif)$/i.test(file.type) || !window.createImageBitmap) return null;
+    if (file.size > 40 * 1024 * 1024) return null;
+    try {
+      const bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, THUMB_SIZE / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      if (bitmap.close) bitmap.close();
+      const webp = canvas.toDataURL('image/webp', 0.7);
+      return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.7);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Sends once every file in the tray has finished uploading.
+  async function sendWithFiles(text) {
+    const botId = state.current;
+    const pending = state.files[botId];
+    pending.sending = true;
+    if (pending.some((item) => !item.id && !item.error)) setTrayNote('Uploading… the message is sent when the files are done.');
+    // Files added while waiting are waited for too.
+    while (pending.some((item) => !item.id && !item.error)) {
+      await Promise.allSettled(pending.map((item) => item.ready));
+    }
+    pending.sending = false;
+    if (state.files[botId] !== pending) return;
+    if (!pending.length && !text.trim()) { setTrayNote(''); return; }
+    if (pending.some((item) => item.error)) {
+      // Keep everything so nothing is lost; the failed tiles say what went wrong.
+      if (state.current === botId) {
+        if (!els.input.value) els.input.value = text;
+        setTrayNote('Some files failed to upload. Remove them (×) or add them again, then send.');
+      } else {
+        store.set(`hub.draft.${botId}`, text);
+      }
+      return;
+    }
+    delete state.files[botId];
+    if (state.current !== botId) {   // switched bots while uploading: send it there anyway, quietly
+      const current = state.current;
+      state.current = botId;
+      sendMessage(text, undefined, pending.map(sentFile));
+      state.current = current;
+      renderHistory();
+      return;
+    }
+    setTrayNote('');
+    sendMessage(text, undefined, pending.map(sentFile));
+  }
+
+  const sentFile = (item) => ({ id: item.id, name: item.file.name || 'file', type: item.file.type, size: item.file.size, thumb: item.thumb });
 
   // ---------------- autocomplete ----------------
   function requestSuggestions() {
@@ -643,9 +863,44 @@
     event.preventDefault();
     if (state.suggestIndex >= 0) { applySuggestion(state.suggestIndex); return; }
     const text = els.input.value;
+    const pending = state.files[state.current] || [];
+    if (pending.sending) { setTrayNote('Still uploading the files of your last message…'); return; }
+    const hasFiles = !!pending.length;
+    if (!text.trim() && !hasFiles) return;
     els.input.value = '';
     hideSuggestions();
-    sendMessage(text);
+    if (hasFiles) sendWithFiles(text); else sendMessage(text);
+  });
+
+  els.attach.addEventListener('click', () => els.fileInput.click());
+  els.fileInput.addEventListener('change', () => { addFiles([...els.fileInput.files]); els.fileInput.value = ''; });
+  els.input.addEventListener('paste', (event) => {
+    const files = event.clipboardData && event.clipboardData.files;
+    if (!files || !files.length || !acceptsFiles(botById(state.current))) return;
+    event.preventDefault();
+    addFiles([...files]);
+  });
+
+  // Drag files anywhere onto the page. Always cancel the drop so the browser doesn't open the file.
+  let dragDepth = 0;
+  const draggingFiles = (event) => !!event.dataTransfer && [...event.dataTransfer.types].includes('Files');
+  const endDrag = () => { dragDepth = 0; els.chat.classList.remove('drop-target'); };
+  document.addEventListener('dragenter', (event) => {
+    if (!draggingFiles(event)) return;
+    dragDepth++;
+    els.chat.classList.toggle('drop-target', acceptsFiles(botById(state.current)));
+  });
+  document.addEventListener('dragleave', (event) => { if (draggingFiles(event) && --dragDepth <= 0) endDrag(); });
+  document.addEventListener('dragover', (event) => {
+    if (!draggingFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  });
+  document.addEventListener('drop', (event) => {
+    if (!draggingFiles(event)) return;
+    event.preventDefault();
+    endDrag();
+    addFiles([...event.dataTransfer.files]);
   });
   els.input.addEventListener('input', () => { state.historyPos = -1; requestSuggestions(); });
   els.input.addEventListener('blur', () => setTimeout(hideSuggestions, 100));

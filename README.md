@@ -6,6 +6,8 @@ One web page to chat with all your bots, the same way you would in Discord.
 - The sidebar shows every configured bot with a live online/offline dot.
 - Replies render like Discord: markdown, embeds with colors and fields, images.
 - Clickable command list (with a filter) and autocomplete, when the bot supports them.
+- Attach files (button, paste or drag and drop) for bots that accept them: up to 10 files of 25 MB per message.
+  The hub keeps them in `uploads/` for 3 days, then deletes them.
 - Unread badges, per-bot command history (↑/↓), drafts kept per bot, copy / send-again on hover,
   and shortcuts: <kbd>Alt</kbd>+<kbd>↑↓</kbd> switch bot, <kbd>Ctrl</kbd>+<kbd>/</kbd> commands.
 - Password login with signed cookies and a lockout after 5 wrong attempts.
@@ -35,6 +37,8 @@ In `.env`:
 | `HUB_TITLE` | Name shown in the sidebar and browser tab |
 | `HUB_HOST_PORT` | Host port Nginx forwards to (default `8095`) |
 | `SESSION_DAYS` | How long a login lasts (default 30) |
+| `UPLOAD_MAX_MB` | Largest file someone can attach (default 25) |
+| `UPLOAD_KEEP_DAYS` | Days the hub keeps attached files in `uploads/` (default 3) |
 
 Generate secrets and tokens with:
 
@@ -79,6 +83,18 @@ Same as the bots: `crontab -e`
      hub = HubClient("wss://bots.example.com/bot", token, {"name": "Echo", "prefix": "!"}, on_message)
      asyncio.create_task(hub.run())                          # reconnects by itself
      ```
+
+     To receive files, give `on_message` a third parameter. The page then shows an attach button for this bot:
+
+     ```python
+     async def on_message(message, user, attachments):
+         for file in attachments:                            # .name .type .size
+             data = await file.read()                        # bytes; or await file.text()
+             path = await file.save()                        # or into hub_files/ in the bot's folder
+     ```
+
+     Files saved to `hub_files/` are deleted after 3 days (`HubClient(..., download_dir=..., keep_days=...)`).
+     Move anything you want to keep elsewhere.
    - **Other languages:** implement [PROTOCOL.md](PROTOCOL.md). It's three message types.
 
 ## Development

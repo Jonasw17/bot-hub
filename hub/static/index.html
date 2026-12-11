@@ -51,8 +51,14 @@
         <button type="button" class="jump-button" id="jump-button" hidden>New messages ↓</button>
       </div>
 
-      <form class="composer" id="composer" autocomplete="off">
+      <div class="tray" id="tray" hidden>
+        <div class="tray-files" id="tray-files"></div>
+        <p class="tray-note" id="tray-note" role="alert"></p>
+      </div>
+      <form class="composer" id="composer" autocomplete="off" data-max-files="{{max_files}}" data-max-bytes="{{max_bytes}}" data-keep-days="{{keep_days}}">
         <ul class="suggestions" id="suggestions" role="listbox" hidden></ul>
+        <button type="button" class="attach-button" id="attach-button" title="Attach files" aria-label="Attach files" hidden>+</button>
+        <input type="file" id="file-input" multiple hidden>
         <input id="input" type="text" maxlength="2000" placeholder="Message" aria-label="Message"
                aria-autocomplete="list" aria-controls="suggestions" disabled>
         <button type="submit" id="send" disabled>Send</button>
@@ -62,6 +68,7 @@
         <span><kbd>Tab</kbd> complete</span>
         <span><kbd>Alt</kbd>+<kbd>↑↓</kbd> switch bot</span>
         <span><kbd>Ctrl</kbd>+<kbd>/</kbd> commands</span>
+        <span id="files-hint" hidden>Paste or drop files to attach</span>
       </div>
     </main>
   </div>
